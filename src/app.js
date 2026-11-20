@@ -121,7 +121,8 @@ const EN = {
 function bilingual(es){
   const k = (es||'').trim();
   const en = EN[k];
-  return en ? `${es} <span style="font-style:italic;color:#9AA6B2;font-weight:normal;font-size:0.82em;">${en}</span>` : (es||'');
+  // Traducción en gris medio (antes #9AA6B2: muy clara, casi no se leía impresa)
+  return en ? `${es} <span style="font-style:italic;color:#6F7C89;font-weight:normal;font-size:0.85em;">${en}</span>` : (es||'');
 }
 const STATUS = {
   'Abierto':    '#C0392B',
@@ -4233,6 +4234,49 @@ function drawAnexoHeader(page, font, num, nombre, nota){
   if(nota) page.drawText(pdfSafe(nota).slice(0,110), { x:36, y:height-90, size:9, font, color:gray });
 }
 
+// Cortes de página "inteligentes": antes de pasar el reporte a imagen se miden en el DOM las zonas
+// que NO se pueden partir (cada renglón de texto, imágenes, filas de tabla y los títulos junto con lo
+// que les sigue). Devuelve esas zonas en px CSS relativos al contenedor.
+function zonasSinCorte(holder){
+  const base = holder.getBoundingClientRect().top;
+  const zonas = [];
+  const add = (t, b) => { if(b > t) zonas.push([t - base - 2, b - base + 2]); };
+  // Renglones de texto (un rect por línea visual)
+  const walker = document.createTreeWalker(holder, NodeFilter.SHOW_TEXT);
+  const range = document.createRange();
+  while(walker.nextNode()){
+    const n = walker.currentNode;
+    if(!n.textContent.trim()) continue;
+    range.selectNodeContents(n);
+    for(const rc of range.getClientRects()) add(rc.top, rc.bottom);
+  }
+  // Imágenes / gráficos
+  holder.querySelectorAll('img,svg,canvas').forEach(el => { const rc = el.getBoundingClientRect(); add(rc.top, rc.bottom); });
+  // Filas de tabla (celdas con borde): no se parten si son razonablemente bajas
+  holder.querySelectorAll('tr').forEach(el => { const rc = el.getBoundingClientRect(); if(rc.height < 260) add(rc.top, rc.bottom); });
+  // Títulos de sección: nunca quedan solos al pie de página (van con al menos un renglón de lo que sigue)
+  holder.querySelectorAll('h1,h2,h3,h4').forEach(el => { const rc = el.getBoundingClientRect(); add(rc.top, rc.bottom + 40); });
+  // Preguntas / rótulos en negrita en su propio renglón: van con su respuesta
+  holder.querySelectorAll('b,strong').forEach(el => {
+    const p = el.parentElement;
+    if(p && p.textContent.trim() === el.textContent.trim()){ const rc = p.getBoundingClientRect(); add(rc.top, rc.bottom + 22); }
+  });
+  return zonas;
+}
+// Busca el mejor punto de corte <= ideal que no caiga dentro de ninguna zona protegida.
+// No acepta páginas de menos del 55% de alto (en ese caso corta en el ideal).
+function mejorCorte(ideal, desde, zonas){
+  const minimo = desde + (ideal - desde) * 0.55;
+  let y = ideal;
+  for(let vueltas = 0; vueltas < 500; vueltas++){
+    const choca = zonas.find(([t, b]) => y > t && y < b);
+    if(!choca) return y;
+    y = choca[0];                 // sube hasta justo antes de la zona que se cortaría
+    if(y <= minimo) return ideal;
+  }
+  return ideal;
+}
+
 // Convierte una franja vertical de un canvas a bytes PNG (para pdf-lib).
 function canvasRegionToPngBytes(srcCanvas, sy, sh){
   const c = document.createElement('canvas');
@@ -4271,18 +4315,26 @@ async function buildRecordPdf(id){
     holder.style.cssText = `position:fixed;left:-99999px;top:0;width:${HOLDER_W}px;background:#ffffff;color:#222;font-family:Calibri,Arial,sans-serif;font-size:11pt;padding:0;`;
     holder.innerHTML = `${body}${firmaVisadoHtml(r)}`;
     document.body.appendChild(holder);
+    // Espera a que carguen imágenes/fuentes para medir bien los renglones
+    try{ if(document.fonts && document.fonts.ready) await document.fonts.ready; }catch(e){}
+    await Promise.all([...holder.querySelectorAll('img')].map(im => im.complete ? null : new Promise(res => { im.onload = im.onerror = res; })));
+    const zonasCss = zonasSinCorte(holder);
 
     const canvas = await html2canvas(holder, { scale: 2, backgroundColor: '#ffffff', useCORS: true, logging: false });
     holder.remove(); holder = null;
 
-    // 2) Documento final: se corta el canvas en páginas A4
+    // 2) Documento final: se corta el canvas en páginas A4, eligiendo cortes que no partan renglones
     const outDoc = await PDFDocument.create();
     const helv = await outDoc.embedFont(StandardFonts.Helvetica);
     const cw = canvas.width;
+    const k = cw / HOLDER_W;                                   // px CSS -> px de canvas
+    const zonas = zonasCss.map(([t, b]) => [t * k, b * k]).sort((a, b) => a[0] - b[0]);
     const pageSlicePx = Math.max(1, Math.floor(contentH * cw / contentW));
     let sy = 0;
     while(sy < canvas.height){
-      const sh = Math.min(pageSlicePx, canvas.height - sy);
+      const restante = canvas.height - sy;
+      const sh = restante <= pageSlicePx ? restante
+        : Math.max(1, Math.floor(mejorCorte(sy + pageSlicePx, sy, zonas) - sy));
       const png = canvasRegionToPngBytes(canvas, sy, sh);
       const img = await outDoc.embedPng(png);
       const hPt = sh * (contentW / cw);
